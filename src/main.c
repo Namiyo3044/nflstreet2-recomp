@@ -902,10 +902,33 @@ static void rain_box_drops(CPUState* ctx) {
     num[0] = num[1] = num[2] = 0; num[3] = RAIN_DROPS;
 }
 
+/* Random seeds. The game seeds its random number generators from the time base (0x801CF7AC -> OSGetTick), which in
+   the port starts at the same value and runs the same way to that point each time: every run got the same "random"
+   numbers (the same two teams highlighted on Select Teams, the same first loading picture). These seed reads get the
+   time base mixed with the PC's own: GRand::Init (0x80033B80 -> 0x802371B0), the loading pictures' start (0x80194808),
+   the generator behind rand-in-range 0x8022C8F0 (0x8022C894; menus' random picks, Select Teams' teams among them) and
+   the one at 0x80003C94. */
+#define TICK_GET_FN 0x801CF7ACu
+static bool g_seed_fixed;   /* recording or playing back input, or a sync log: runs must match */
+static int tick_seed(CPUState* ctx) {
+    if (g_seed_fixed || (ctx->lr != 0x80033B90u && ctx->lr != 0x8019480Cu && ctx->lr != 0x8022C8A4u && ctx->lr != 0x80003CA4u)) return 0;
+    static u32 host;
+    if (!host) {
+        host = (u32)time(NULL) * 2654435761u ^ (u32)clock() * 40503u;
+        host ^= host >> 15; host *= 0x2C1B3C6Du; host ^= host >> 12;
+        if (!host) host = 0x6A09E667u;
+    }
+    ctx->gpr[3] = (u32)ctx->timebase ^ host;
+    printf("random: %s seeded from the PC (0x%08X)\n", ctx->lr == 0x80033B90u ? "game" : ctx->lr == 0x8019480Cu ? "loading pictures" : ctx->lr == 0x8022C8A4u ? "menus" : "startup generator", ctx->gpr[3]); fflush(stdout);
+    ctx->pc = ctx->lr;
+    return 1;
+}
+
 int dolrecomp_dispatch_replacement(CPUState* ctx, u32 address) {
     if (address == RAIN_DROPS_FN_A || address == RAIN_DROPS_FN_B) rain_box_drops(ctx);
     if (g_watch_n) watch_check(ctx, address);
     if (address == UIS_NATIVE_DISPATCH && uis_native_hook(ctx)) return 1;
+    if (address == TICK_GET_FN && tick_seed(ctx)) return 1;
     if (address == LOD_AREA_FN && false && lod_area_hook(ctx)) return 1;   /* not reached for calls inside the engine; see lodfix.c */
     if (g_lod_log) lod_log(ctx, address);
     g_trace[g_trace_pos++ % TRACE_LEN] = address;
@@ -1516,6 +1539,7 @@ int main(int argc, char** argv) {
     g_dvd_read = 0x8023F3A4u;          /* DVDReadAsyncPrio */
     g_dvd_close = 0x8023F15Cu;         /* DVDClose */
     direct_hook(UIS_NATIVE_DISPATCH);
+    direct_hook(TICK_GET_FN);
     direct_hook(LOD_AREA_FN);
     direct_hook(g_dvd_open);
     direct_hook(g_dvd_path);
@@ -1631,6 +1655,7 @@ int main(int argc, char** argv) {
             gx_raster_transform_when_recorded();   /* (the vertices transformed there too) */
     }
 #endif
+    g_seed_fixed = play_input || record_input || sync_log;
     if (play_input && !netsync_play(play_input))
         return 1;
     if (record_input && !play_input && !netsync_record(record_input))
